@@ -1,0 +1,12 @@
+.venv/
+venv/
+private/
+__pycache__/
+*.py[cod]
+*.xlsx
+*.xls
+*.csv
+*.json
+.env
+.streamlit/secrets.toml
+.pilot_auth/
