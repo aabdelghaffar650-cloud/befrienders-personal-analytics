@@ -38,12 +38,28 @@ def ensure_fonts():
         if fontname(bold) not in pdfmetrics.getRegisteredFontNames():
             pdfmetrics.registerFont(TTFont(fontname(bold),str(path)))
 
+def arabic_operation(text,size,bold,operation):
+    """Try native shaping first; use portable shaping if RAQM is unavailable.
+
+    Never fall back to reversing Arabic characters or drawing disconnected letters.
+    """
+    pixels=max(1,round(size*3))
+    if features.check('raqm'):
+        try:
+            font=ImageFont.truetype(str(FONTS[bold]),pixels,layout_engine=ImageFont.Layout.RAQM)
+            return operation(font,text)
+        except (RuntimeError, ValueError, OSError):
+            pass
+    from arabic_reshaper import reshape
+    from bidi.algorithm import get_display
+    visual=get_display(reshape(text))
+    font=ImageFont.truetype(str(FONTS[bold]),pixels,layout_engine=ImageFont.Layout.BASIC)
+    return operation(font,visual)
+
 def text_width(text,size,bold=False):
     s=str(text)
     if ARABIC.search(s):
-        if not features.check('raqm'): raise RuntimeError('Pillow RAQM support required for Arabic text')
-        font=ImageFont.truetype(str(FONTS[bold]),max(1,round(size*3)),layout_engine=ImageFont.Layout.RAQM)
-        return font.getlength(s)/3
+        return arabic_operation(s,size,bold,lambda font,visual:font.getlength(visual))/3
     return pdfmetrics.stringWidth(s,fontname(bold),size)
 
 def wrap(text,width,size,bold=False):
@@ -87,9 +103,13 @@ class Report:
         if align=='center': x-=w/2
         if align=='right': x-=w
         if ARABIC.search(s):
-            # RAQM handles Arabic shaping and bidirectional runs consistently.
-            scale=3; ft=ImageFont.truetype(str(FONTS[bold]),round(size*scale),layout_engine=ImageFont.Layout.RAQM)
-            box=ft.getbbox(s,anchor='ls'); im=Image.new('RGBA',(max(1,box[2]-box[0]+4),max(1,box[3]-box[1]+4)),(0,0,0,0)); ImageDraw.Draw(im).text((2-box[0],2-box[1]),s,font=ft,fill=color,anchor='ls')
+            scale=3
+            def raster(ft,visual):
+                box=ft.getbbox(visual,anchor='ls')
+                im=Image.new('RGBA',(max(1,box[2]-box[0]+4),max(1,box[3]-box[1]+4)),(0,0,0,0))
+                ImageDraw.Draw(im).text((2-box[0],2-box[1]),visual,font=ft,fill=color,anchor='ls')
+                return box,im
+            box,im=arabic_operation(s,size,bold,raster)
             self.c.drawImage(ImageReader(im),x+(box[0]-2)/scale,y-(box[3]+2)/scale,width=im.width/scale,height=im.height/scale,mask='auto'); return
         self.c.setFillColor(HexColor(color)); self.c.setFont(fontname(bold),size); self.c.drawString(x,y,s)
     def new_page(self,section=None):
@@ -165,7 +185,9 @@ class Report:
             a=pd.to_numeric(pd.Series(list(t.x)),errors='coerce').dropna().to_numpy(); a=a[np.isfinite(a)]
             if not len(a): self.lines(title+' — No data'); return
             # Plotly auto-binning is browser-dependent; PDF uses a deterministic histogram.
-            counts,edges=np.histogram(a,bins='auto'); labels=[f'{edges[i]:.1f}–{edges[i+1]:.1f}' for i in range(len(counts))]; series=[('Count',dict(zip(labels,counts)),C[0])]; title+=' • PDF bins'
+            q25,q75=np.percentile(a,[25,75]); spread=float(np.max(a)-np.min(a)); width=2*float(q75-q25)/np.cbrt(len(a)); bins='auto'
+            if width>0 and spread/width>60: bins=60
+            counts,edges=np.histogram(a,bins=bins); labels=[f'{edges[i]:.1f}–{edges[i+1]:.1f}' for i in range(len(counts))]; series=[('Count',dict(zip(labels,counts)),C[0])]; title+=' • PDF bins'
         elif typ=='bar' and t.orientation=='h':
             pairs=list(zip(t.y,t.x)); raw_colors=t.marker.color; colors=list(raw_colors) if not isinstance(raw_colors,str) and raw_colors is not None else [raw_colors or C[0]]; peak=max([float(v) for _,v in pairs]+[1]);
             if not pairs: self.lines(title+' — No data'); return
@@ -211,14 +233,43 @@ class Report:
             else: self.lines(val,9,C[2] if kind=='success' else MUTED)
     def finish(self): self.c.showPage(); self.c.save(); return self.buf.getvalue()
 
+class PDFExportError(RuntimeError):
+    def __init__(self,section,stage,cause):
+        # Safe diagnostics: no original values, paths or Google credentials.
+        self.section=section
+        self.stage=stage
+        self.cause_type=type(cause).__name__
+        super().__init__(f'{section} / {stage} ({self.cause_type})')
+
 def build_pdf(scope,page,df,quality,f,dates,workers,areas,visits,stamp,mode,tab):
     if scope not in ('current','all') or page not in PAGES: raise ValueError('Invalid export scope')
     period=' – '.join(str(d) for d in dates) if len(dates)==2 else 'All loaded dates (incomplete selection)'
     filters=f'Dates: {period} | Workers: {", ".join(workers) or "All"} | Areas: {", ".join(areas) or "All"} | Visits: {", ".join("First visit" if n==0 else f"Follow-up {n}" for n in visits) or "All"}'
-    report=Report(f'{mode} / {tab} / {stamp:%Y-%m-%d %H:%M}',filters)
+    try:
+        report=Report(f'{mode} / {tab} / {stamp:%Y-%m-%d %H:%M}',filters)
+    except Exception as exc:
+        raise PDFExportError('PDF','Initialization',exc) from exc
     for name in (PAGES if scope=='all' else (page,)):
-        sink=Collector(); render_page(sink,name,df,quality,f,dates,workers,areas,visits); report.start(name); report.draw(sink.blocks)
-    return report.finish()
+        try:
+            sink=Collector()
+            render_page(sink,name,df,quality,f,dates,workers,areas,visits)
+        except Exception as exc:
+            raise PDFExportError(name,'Dashboard data',exc) from exc
+        try:
+            report.start(name)
+            for block in sink.blocks:
+                try:
+                    report.draw([block])
+                except Exception as exc:
+                    raise PDFExportError(name,'Rendering '+block[0],exc) from exc
+        except PDFExportError:
+            raise
+        except Exception as exc:
+            raise PDFExportError(name,'Page layout',exc) from exc
+    try:
+        return report.finish()
+    except Exception as exc:
+        raise PDFExportError('PDF','Finalization',exc) from exc
 
 def export_dialog(*args):
     import streamlit as st
@@ -232,6 +283,8 @@ def export_dialog(*args):
                 with st.spinner('Generating PDF...'):
                     data=build_pdf(scope,*args)
                 st.download_button('Download PDF',data,file_name=f'Befrienders_{args[0].replace(" ","_") if scope=="current" else "All_Pages"}_{args[8]:%Y%m%d_%H%M}.pdf',mime='application/pdf',key='bf_pdf_download')
+            except PDFExportError as exc:
+                st.error(f'PDF export failed: {exc}. No incomplete PDF was downloaded.')
             except Exception as exc:
                 st.error(f'PDF export failed ({type(exc).__name__}).')
     show()
